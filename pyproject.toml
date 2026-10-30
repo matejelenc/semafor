@@ -1,0 +1,23 @@
+[project]
+name = "semafor"
+version = "0.1.0"
+description = "Detect and count green and red fluorescent bacterial colonies on agar plates."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "joblib>=1.6.0",
+    "matplotlib>=3.11.2",
+    "napari[pyqt6]>=0.9.2",
+    "numpy>=2.4.6",
+    "opencv-python-headless>=5.0.0.93",
+    "pandas>=3.1.0",
+    "scikit-image>=0.26.0",
+    "scipy>=1.17.1",
+]
+
+[project.scripts]
+semafor = "semafor.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
