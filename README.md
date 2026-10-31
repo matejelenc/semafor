@@ -6,6 +6,13 @@ imaged with the ChemiDoc.
 An algorithm finds every colony and decides its colour. You check and correct the result
 in an app, and the program then counts the colonies.
 
+## Open Problems
+1. **Merged colonies.** Overlapping colonies are detected as one circle.
+2. **Edge colonies.** Edge cases: an actual colony or markers/reflection of light?
+3. **Annotations.** Get some ground truth annotations.
+4. **Ambigous cases.** Explicitly model the algorithm to perform two things: identify easy cases for which the probability that the algorithm is true is >= 0.99, and flag others - overlap of both colonies which cannot be classified as green/red.
+
+
 ## Installation (once)
 
 1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
