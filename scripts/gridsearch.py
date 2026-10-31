@@ -2,9 +2,9 @@
 
 1. Every combination of the settings in ``GRID`` is run on every plate that has a checked
    annotation in ``data/annotations/``, and compared with it (``results/gridsearch.csv``).
-2. The best settings are those with the highest mean ``score`` (see
-   :func:`semafor.evaluation.evaluate`). Copy them into ``Params`` in
-   ``src/semafor/detection.py``.
+2. The best settings are those with the highest ``score`` (see
+   :func:`semafor.evaluation.evaluate`), pooled over all colonies. Copy them into ``Params``
+   in ``src/semafor/detection.py``.
 3. Performance on *new* plates is estimated honestly with leave-one-session-out
    cross-validation: for every imaging session, the settings are chosen on the other
    sessions only and then evaluated on the left-out one (``results/performance.csv``,
@@ -21,6 +21,7 @@ from matplotlib.figure import Figure
 from joblib import Parallel, delayed
 
 from semafor import Params, detect, load_plate, read_colonies
+from semafor.detection import plate_mask
 from semafor.evaluation import evaluate
 from semafor.paths import ANNOTATION_DIR, PLATE_DIR, RESULTS_DIR
 
@@ -29,8 +30,9 @@ GRID = {
     "max_radius": [8.0, 10.0, 13.0],
     "threshold": [4.0, 6.0, 8.0, 11.0, 15.0],
 }
+PLATE_MARGINS = [0.0, 0.01, 0.02, 0.03, 0.05]  # cheap: only removes detections near the wall
 RED_THRESHOLDS = [-0.6, -0.45, -0.3, -0.15, 0.0]  # cheap: only relabels, no new detection
-SETTINGS = list(GRID) + ["red_threshold"]
+SETTINGS = list(GRID) + ["plate_margin", "red_threshold"]
 COLORS = {"green": "#1baf7a", "red": "#eb6834"}  # colour-blind-safe stand-ins for green / red
 INK = "#0b0b0b"
 
@@ -38,19 +40,30 @@ INK = "#0b0b0b"
 def run_plate(name: str) -> list[dict]:
     """Evaluates all settings on one plate."""
     plate, true = load_plate(PLATE_DIR / f"{name}.png"), read_colonies(ANNOTATION_DIR / f"{name}.csv")
+    masks = {margin: plate_mask(plate, margin) for margin in PLATE_MARGINS}
     rows = []
     for values in itertools.product(*GRID.values()):
         settings = dict(zip(GRID, values))
-        predicted = detect(plate, Params(**settings))
-        for red_threshold in RED_THRESHOLDS:
-            predicted["label"] = np.where(predicted["log_ratio"] > red_threshold, "red", "green")
-            rows.append({"plate": name, **settings, "red_threshold": red_threshold, **evaluate(predicted, true)})
+        detected = detect(plate, Params(**settings, plate_margin=min(PLATE_MARGINS)))
+        for margin, mask in masks.items():
+            predicted = detected[mask[detected["y"].astype(int), detected["x"].astype(int)]].reset_index(drop=True)
+            for red_threshold in RED_THRESHOLDS:
+                predicted["label"] = np.where(predicted["log_ratio"] > red_threshold, "red", "green")
+                rows.append({"plate": name, **settings, "plate_margin": margin, "red_threshold": red_threshold,
+                             **evaluate(predicted, true)})
     return rows
 
 
 def best_settings(results: pd.DataFrame) -> pd.Series:
-    """Settings with the highest mean score over the plates in ``results``."""
-    return pd.Series(results.groupby(SETTINGS)["score"].mean().idxmax(), index=SETTINGS)
+    """Settings with the highest score over all colonies of the plates in ``results``.
+
+    The score is pooled over colonies (not averaged over plates), so that a plate with 20
+    colonies does not weigh as much as a plate with 2000.
+    """
+    n = results[["true_green", "true_red", "pred_green", "pred_red"]].sum(axis=1)
+    pooled = (results["score"] * n).groupby([results[s] for s in SETTINGS]).sum() / n.groupby(
+        [results[s] for s in SETTINGS]).sum()
+    return pd.Series(pooled.idxmax(), index=SETTINGS)
 
 
 def summarise(performance: pd.DataFrame) -> str:

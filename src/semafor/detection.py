@@ -5,8 +5,8 @@ The algorithm has four steps:
 1. **Background removal.** The agar glows unevenly. A white top-hat filter (the image minus
    its morphological opening with a disc larger than any colony) keeps only small bright
    objects, i.e. the colonies.
-2. **Plate mask.** The dish is the largest bright region of the image. Detections outside
-   it, or in a thin band along its rim (mostly reflections), are ignored.
+2. **Plate mask.** The inner wall of the dish is found as a circle. Detections outside it,
+   or in a thin band along it (mostly reflections), are ignored.
 3. **Detection.** Every colony is bright in at least one channel, so colonies are searched
    for in the pixel-wise maximum of both background-free channels. The Laplacian-of-Gaussian
    blob detector (:func:`skimage.feature.blob_log`) returns a centre and radius per colony.
@@ -22,7 +22,9 @@ import cv2
 import numpy as np
 import pandas as pd
 from scipy import ndimage
+from scipy.signal import find_peaks
 from skimage.feature import blob_log
+from skimage.measure import CircleModel, ransac
 
 from semafor.plates import Plate
 
@@ -43,17 +45,20 @@ class Params:
             merged into one.
         background_size: Diameter (px) of the disc used to estimate the agar background.
             Must be clearly larger than the largest colony.
-        plate_margin: Width of the band along the dish rim that is ignored, as a fraction
-            of the dish radius.
+        plate_margin: Width of the band along the inner wall of the dish that is ignored,
+            as a fraction of the wall radius.
+
+    The defaults were tuned with ``scripts/gridsearch.py`` on 17 checked plates from all 8
+    imaging sessions (2026-10-31); see ALGORITHM.md.
     """
 
-    min_radius: float = 3.0
-    max_radius: float = 10.0
-    threshold: float = 8.0
-    red_threshold: float = -0.3
+    min_radius: float = 2.0
+    max_radius: float = 8.0
+    threshold: float = 11.0
+    red_threshold: float = -0.15
     overlap: float = 0.5
     background_size: int = 41
-    plate_margin: float = 0.03
+    plate_margin: float = 0.01
 
 
 def remove_background(image: np.ndarray, size: int) -> np.ndarray:
@@ -63,20 +68,72 @@ def remove_background(image: np.ndarray, size: int) -> np.ndarray:
     return cv2.morphologyEx(smooth, cv2.MORPH_TOPHAT, disc)
 
 
-def plate_mask(plate: Plate, margin: float = 0.0) -> np.ndarray:
-    """Returns a boolean mask that is True inside the dish.
+def dish_circle(plate: Plate) -> tuple[float, float, float]:
+    """Finds the inner wall of the dish, i.e. the edge of the agar.
 
-    The dish is the largest bright region of the heavily blurred log-image (Otsu threshold),
-    with holes filled. Pixels closer than ``margin`` × (dish radius) to its edge are excluded,
-    which removes most reflections on the dish rim.
+    1. The whole dish (including its plastic rim) is the largest bright region of the heavily
+       blurred log-image (Otsu threshold). It gives a rough centre and radius.
+    2. The dish edge shows up as thin bright concentric rings a little inside that radius:
+       the inner wall, and on some plates also the outer rim. Along 360 rays from the rough
+       centre, every clear brightness peak is a candidate ring point. Colonies near the wall
+       produce peaks too, but only rings produce peaks that lie on one circle at many angles.
+    3. Circles are fitted to the candidate points with RANSAC, which ignores the colony peaks,
+       one after another (the points of each found ring are removed before the next fit).
+       Rings must have points at >= 30 % of the angles and share the centre of the
+       best-supported ring. The innermost of them is the inner wall.
+
+    Returns:
+        Centre x, centre y and radius of the inner wall, in pixels.
     """
     blurred = cv2.GaussianBlur(np.log1p(plate.green + plate.red), (0, 0), 8)
     blurred = cv2.normalize(blurred, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     _, bright = cv2.threshold(blurred, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, regions, stats, _ = cv2.connectedComponentsWithStats(bright)
     dish = ndimage.binary_fill_holes(regions == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    radius = np.sqrt(dish.sum() / np.pi)
-    return ndimage.distance_transform_edt(dish) > margin * radius
+    rows, cols = np.nonzero(dish)
+    cx, cy, rough = cols.mean(), rows.mean(), np.sqrt(dish.sum() / np.pi)
+
+    image = cv2.GaussianBlur(np.log1p(np.maximum(plate.green, plate.red)), (0, 0), 1.5)
+    radii = np.arange(0.85 * rough, rough, 0.5)
+    points, angles = [], []
+    for k, angle in enumerate(np.linspace(0, 2 * np.pi, 360, endpoint=False)):
+        x, y = (cx + radii * np.cos(angle)).astype(np.float32), (cy + radii * np.sin(angle)).astype(np.float32)
+        profile = cv2.remap(image, x[None], y[None], cv2.INTER_LINEAR)[0]
+        peaks, _ = find_peaks(profile, prominence=0.15)  # in log units: at least ~16 % brighter than around it
+        points.extend(zip(x[peaks], y[peaks]))
+        angles.extend([k] * len(peaks))
+    points, angles = np.array(points), np.array(angles)
+
+    rings = []  # (support, x, y, radius)
+    for _ in range(4):
+        if len(points) < 3:
+            break
+        model, inliers = ransac(points, CircleModel, min_samples=3, residual_threshold=2, max_trials=3000, rng=0,
+                                is_model_valid=lambda m, *_: 0.86 * rough < m.radius < rough)
+        if model is None:
+            break
+        support = len(np.unique(angles[inliers])) / 360
+        if support < 0.3:
+            break
+        rings.append((support, *model.center, model.radius))
+        points, angles = points[~inliers], angles[~inliers]
+    if not rings:  # no ring found: fall back to the typical wall position
+        return cx, cy, 0.93 * rough
+    _, bx, by, _ = max(rings)
+    concentric = [ring for ring in rings if np.hypot(ring[1] - bx, ring[2] - by) < 10]
+    _, x, y, radius = min(concentric, key=lambda ring: ring[3])
+    return x, y, radius
+
+
+def plate_mask(plate: Plate, margin: float = 0.0) -> np.ndarray:
+    """Returns a boolean mask that is True on the agar, inside the inner wall of the dish.
+
+    A band of width ``margin`` × (wall radius) along the wall is excluded as well, which
+    removes reflections on the wall.
+    """
+    cx, cy, radius = dish_circle(plate)
+    rows, cols = np.indices(plate.green.shape)
+    return np.hypot(cols - cx, rows - cy) < (1 - margin) * radius
 
 
 def mean_in_discs(images: list[np.ndarray], colonies: pd.DataFrame, fraction: float = 0.7) -> list[np.ndarray]:
@@ -100,8 +157,8 @@ def detect(plate: Plate, params: Params = Params()) -> pd.DataFrame:
 
     Args:
         plate: The aligned plate image.
-        params: Detector settings. The defaults were chosen by eye on a few plates; replace
-            them with the result of ``scripts/gridsearch.py`` once plates are annotated.
+        params: Detector settings. The defaults were tuned on checked plates with
+            ``scripts/gridsearch.py``.
 
     Returns:
         Table with one row per colony and columns ``x``, ``y``, ``radius`` (pixels),

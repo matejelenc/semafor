@@ -4,7 +4,7 @@ This document explains how semafor finds and classifies colonies, why it is buil
 and how its accuracy is measured. For how to *use* it, see the [README](README.md). The
 code is in [`src/semafor/`](src/semafor/); every step below names the function that does it.
 
-Numbers quoted here come from the 86 plates (8 imaging sessions, ~96 000 detected colonies)
+Numbers quoted here come from the 86 plates (8 imaging sessions, ~90 000 detected colonies)
 in `data/raw/` as of 2026-10-30, see `results/image_statistics.csv` and `.png`.
 
 ## Overview
@@ -70,16 +70,30 @@ objects, i.e. colonies. The disc must be clearly larger than the largest colony 
 
 ## 4. Dish mask (`detection.plate_mask`)
 
-Detections outside the dish, and on its rim (bright reflections), are discarded. The dish is
-the largest bright connected region of the heavily blurred log-image (σ = 8 px, Otsu
-threshold), with holes filled. A band of width `plate_margin` × dish radius (3 %) along its
-edge is excluded, using the Euclidean distance transform.
+Only detections on the agar, inside the **inner wall** of the dish, are kept
+(`detection.dish_circle`). The wall and the plastic rim glow, and reflections and condensation
+there look like faint colonies. On the 17 checked plates, half of all false detections were
+on or beyond the inner wall with the previous mask (the largest bright region of the image),
+which also contains the rim.
 
-Two alternatives were tried and rejected. Fitting a circle to the dish fails on plates whose
-dish touches the crop edge. Masking only the glowing agar failed on plates with weak,
-uneven glow, where it lost up to 20 % of real colonies. The chosen mask errs on the
-generous side: a false detection on the rim costs one click in the app, a missed colony
-costs more.
+1. **Rough dish.** The largest bright connected region of the heavily blurred log-image
+   (σ = 8 px, Otsu threshold, holes filled) gives a rough centre and radius R.
+2. **Ring points.** The wall and the rim appear as thin bright concentric rings at
+   0.85–1.0 R. Along 360 rays from the rough centre, every clear brightness peak of the lightly
+   blurred log-image (prominence 0.15, i.e. ≳ 16 % brighter than its surroundings) is a
+   candidate ring point. Colonies near the wall also produce peaks, but only rings produce
+   peaks that lie on one circle at many angles.
+3. **Circle fits.** Circles are fitted with RANSAC (2 px tolerance), one after the other,
+   removing the points of each ring before the next fit. A ring needs points at ≥ 30 % of
+   the angles. Among the rings concentric with the best-supported one, the innermost is the
+   inner wall. If no ring is found, a circle of 0.93 R is used.
+
+On all 86 plates, the fitted wall was checked by eye. Its radius is 496–523 px (0.90–0.96 R).
+A band of `plate_margin` × wall radius (2 %, ~10 px) along the inner wall is excluded as well.
+Rejected alternatives: masking only the glowing agar lost up to 20 % of real colonies on
+plates with weak, uneven glow; fitting one circle to the outline of the bright region locks
+onto the outer rim, and fitting one circle to the strongest peak per ray locks onto colonies
+along the wall on dense plates.
 
 ## 5. Detection (`detection.detect`)
 
@@ -96,15 +110,15 @@ If two detections overlap by more than `overlap` (50 %) of their area, the small
 dropped. Unlike the Hough transform used by the MATLAB script, LoG uses all pixels of a
 colony, not only its edge, so it is robust to blurry colonies.
 
-The searched radius range (`min_radius`–`max_radius`, default 3–10 px) is the most
+The searched radius range (`min_radius`–`max_radius`, default 2–8 px) is the most
 important trade-off. Colonies range from ~3 px (dense plates of the July 2026 sessions) to
 ~13 px (sparse plates). A larger `max_radius` makes the detector put one large circle around
-clusters of small colonies; a smaller one under-sizes big colonies (which are still found,
-only with too small a radius). In the current predictions, 29 % of colonies sit at the lower
-bound and 7 % at the upper bound, so `scripts/gridsearch.py` also tries 2 px and 13 px.
+clusters of small colonies; a smaller one under-sizes big colonies, which are still found,
+only with too small a radius. Only the count matters, so the tuning (section 8) prefers the
+small `max_radius`: 15 % of colonies now sit at the upper bound of 8 px, 4 % at the lower.
 
-`threshold` is in grey levels of the top-hat image. 8 was chosen by visual inspection:
-at 3–5, noise in the dim cy3 channel was detected as colonies.
+`threshold` is in grey levels of the top-hat image. The tuned value is 11: at 3–5, noise in
+the dim cy3 channel is detected as colonies; above ~15, faint real colonies are missed.
 
 ## 6. Classification (`detection.detect`, `detection.mean_in_discs`)
 
@@ -125,22 +139,28 @@ modes at nearly the same place in every session (median log_ratio per label):
 
 | session | green | red |
 |---|---|---|
-| 20251204 | −1.07 | 0.68 |
-| 20260115 | −0.88 | 0.59 |
-| 20260305 | −1.22 | 0.42 |
-| 20260527 | −1.06 | 0.13 |
-| 20260720 | −0.96 | 0.70 |
-| 20260727 | −0.98 | 0.60 |
-| 20260730 | −0.90 | 0.69 |
-| 20261028 | −1.04 | 0.70 |
+| 20251204 | −1.08 | 0.70 |
+| 20260115 | −0.90 | 0.78 |
+| 20260305 | −1.31 | 0.40 |
+| 20260527 | −1.10 | 0.14 |
+| 20260720 | −0.98 | 0.71 |
+| 20260727 | −1.02 | 0.62 |
+| 20260730 | −0.90 | 0.70 |
+| 20261028 | −1.05 | 0.71 |
 
 A green colony's cy3 signal is ~10 % of its cy2 signal (log_ratio ≈ −1, bleed-through); a
-red colony is 2–5× brighter in cy3. The default threshold of −0.3 lies in the gap. Session
-20260527 is the closest call (red mode at 0.13, probably a different exposure setting).
-6 % of all colonies lie within ±0.2 of the threshold. They are concentrated on a few plates
-with many weakly fluorescent colonies (column `ambiguous_pct` in
-`results/image_statistics.csv`, up to 36 % on 20260115_d5), which deserve the most careful
+red colony is 2–5× brighter in cy3. The default threshold of −0.15 lies in the gap: the
+minimum of the log_ratio density (pooled over all colonies) is at −0.13, and per session
+between −0.18 and +0.06, except for 20260527, the closest call (minimum at −0.30, red mode
+at 0.14, probably a different exposure setting). There, 3 % of colonies lie between the
+minimum and −0.15 and may be red colonies called green. 1.7 % of all colonies lie within
+±0.1 of the threshold. Plates with many colonies near the threshold are listed in column
+`ambiguous_pct` of `results/image_statistics.csv` (±0.2); they deserve the most careful
 checking.
+
+The colour threshold could **not** be tuned independently on the annotations: their colours
+were assigned with the same ratio rule (section 8), so the tuning only confirms that −0.15
+reproduces them. The density minimum above is the actual evidence for the value.
 
 A per-plate two-component Gaussian mixture was considered and rejected: many plates
 contain (almost) only one strain, where a mixture fit would invent a second class.
@@ -168,11 +188,16 @@ positives, unpaired true colonies are false negatives.
 ## 8. Tuning and performance estimate (`scripts/gridsearch.py`)
 
 **Grid.** `min_radius` ∈ {2, 3, 4}, `max_radius` ∈ {8, 10, 13}, `threshold` ∈
-{4, 6, 8, 11, 15}, `red_threshold` ∈ {−0.6, −0.45, −0.3, −0.15, 0}: 225 combinations.
+{4, 6, 8, 11, 15}, `plate_margin` ∈ {0, 0.01, 0.02, 0.03, 0.05}, `red_threshold` ∈
+{−0.6, −0.45, −0.3, −0.15, 0}: 5625 combinations. `plate_margin` only removes detections and
 `red_threshold` only relabels, so only 45 detector runs per plate are needed. Plates run in
 parallel (joblib).
 
-**Selection.** The best settings maximise the mean `score` over all checked plates.
+**Selection.** The best settings maximise the `score` pooled over all colonies of all
+checked plates (each plate's score weighted by its number of colonies). The plain mean over
+plates was rejected: it let the two sparse plates of 20260305 (14 and 36 colonies, most
+false detections being faint specks) push the threshold up and lose real colonies on all
+dense plates.
 
 **Honest performance estimate: leave-one-session-out cross-validation.** Choosing settings
 on the same plates that are used to measure performance overestimates it. So for each
@@ -190,21 +215,48 @@ fraction error contains 0, there is no evidence of a systematic preference for e
 strain. Relative errors on plates with very few colonies of one strain (e.g. 2 red colonies)
 are noisy, so look at the red-fraction error as well.
 
+**Result (2026-10-31).** 17 checked plates, 2–3 per session, 9 827 colonies (3 422 red).
+Leave-one-session-out chooses `threshold` 11, `max_radius` 8 and `red_threshold` −0.15 for
+every held-out session; `min_radius` (2 or 3) and `plate_margin` (0.01 or 0.02) vary but
+barely matter. Estimated performance on a new session:
+
+| metric | value |
+|---|---|
+| score | 0.90 (0.93–0.98 on all but the two sparse 20260305 plates) |
+| precision / recall | 0.89 / 0.94 |
+| green count error | +8.7 % mean bias (95 % CI +0.5 to +23 %), 9.8 % typical |
+| red count error | −1.2 % mean bias (95 % CI −7.5 to +6 %), 9.3 % typical |
+| red fraction error | −3.9 points (95 % CI −8.6 to −0.9) |
+
+The green over-count and the red-fraction bias come mostly from the two sparse 20260305
+plates, where faint specks and debris are counted as (mostly green) colonies; on dense
+plates the errors are a few percent. Compared with the previous hand-picked settings, the
+number of corrections needed on the checked plates (false detections + missed colonies +
+wrong colours) dropped from 20 to 12 per 100 colonies.
+
 ## 9. Caveats
 
-- **Anchoring bias.** Annotations are made by correcting the algorithm's predictions with
-  the default settings. Borderline colonies tend to be left as the algorithm drew them,
-  which flatters the default settings in the tuning and the performance estimate. To
-  measure this, annotate one or two plates from scratch (delete their prediction file
+- **Who annotated.** The 17 checked plates in `data/annotations/` were not annotated by a
+  chemist. They were made by reviewing, by eye, enlarged crops of every doubtful candidate
+  from a deliberately permissive detector run (low threshold, radius 2–20 px): faint
+  detections, detections near the wall, ink on the lid, and large circles that might hold
+  several colonies. Strong detections were accepted without individual review. Clusters
+  were split into single colonies with a small-radius run, and colours were set with the
+  ratio rule at −0.15. They should be spot-checked by a chemist, especially faint colonies,
+  colonies touching the wall, and dense clusters.
+- **Anchoring bias.** Because the annotations start from detector candidates, colonies that
+  no detector setting finds are missing from them, and the colours are circular (section 6).
+  To measure this, annotate one or two plates from scratch (delete their prediction file
   before opening them in the app) and compare.
-- **What to annotate.** At least 2–3 plates per session, including dense plates and plates
-  with a high `ambiguous_pct`, so that cross-validation covers all conditions.
+- **What to annotate next.** More sparse plates (like 20260305), which are the weakest case,
+  and plates with a high `ambiguous_pct`.
 - **8-bit display exports.** Saturated pixels (up to ~1 % on some plates, column
   `cy2_saturated_pct`) make bright colonies' ratios less accurate, and clipping at 0 hides
   faint signals. Exporting raw 16-bit single-channel images with fixed exposure would make
   the colour measurement more robust.
-- **Known false detections:** handwriting on the lid (fluoresces in cy3), reflections on the
-  inner edge of the dish, and single circles around clusters of touching colonies.
+- **Known errors:** handwriting on the lid (fluoresces in cy3), faint specks on sparse
+  plates, two circles on one large colony (radius > 8 px), one circle on two touching
+  colonies, and colonies touching the inner wall, which are ignored.
 
 ## Parameters
 
@@ -212,10 +264,10 @@ All in `detection.Params`; pass different values as `detect(plate, Params(thresh
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `min_radius` | 3 px | smallest colony radius searched for |
-| `max_radius` | 10 px | largest colony radius searched for |
-| `threshold` | 8 | minimum LoG blob strength (≈ grey levels above background) |
-| `red_threshold` | −0.3 | log10(cy3/cy2) above which a colony is red |
+| `min_radius` | 2 px | smallest colony radius searched for (tuned) |
+| `max_radius` | 8 px | largest colony radius searched for (tuned) |
+| `threshold` | 11 | minimum LoG blob strength (≈ grey levels above background) (tuned) |
+| `red_threshold` | −0.15 | log10(cy3/cy2) above which a colony is red (density minimum, section 6) |
 | `overlap` | 0.5 | overlap fraction above which the smaller of two detections is dropped |
 | `background_size` | 41 px | disc diameter for the top-hat background removal |
-| `plate_margin` | 0.03 | ignored band along the dish rim, as fraction of the dish radius |
+| `plate_margin` | 0.01 | ignored band along the inner wall, as fraction of the wall radius (tuned) |

@@ -44,6 +44,10 @@ uv run semafor annotate
 
 The app opens at the first plate you have not checked yet. Colonies the algorithm called
 green have a green circle, red ones a red circle. Fix what is wrong, then press **Next**.
+A quick look is usually enough: on typical plates about 1 in 10 colonies needs a
+correction (mostly faint specks, or two touching colonies with one circle). Look most
+carefully at sparse plates, at ink on the lid, and at colonies touching the dish wall,
+which are not counted.
 
 | Key | Action |
 |---|---|
@@ -97,8 +101,10 @@ colonies whose colour is close to the green/red threshold (check these plates ca
 It also writes `results/image_statistics.png`, which shows the colour of every colony per
 session and the colony sizes.
 
-**Tuning and performance estimate.** Once plates from several sessions are checked
-(ideally 2–3 per session, including dense and ambiguous ones), run:
+**Tuning and performance estimate.** The default settings are already tuned on 17 checked
+plates from all 8 sessions (see [ALGORITHM.md](ALGORITHM.md), section 8), so normally you
+never need to change them. Re-tune only if new kinds of plates look clearly worse. To do
+so, check a few plates per session in the app, then run:
 
 ```
 uv run python scripts/gridsearch.py
@@ -145,7 +151,8 @@ twice, once as green and once as red. That was the problem with the old MATLAB s
 ## Known limitations
 
 - Handwriting on the lid can show up as red "colonies" in cy3. Delete them in the app.
-- Reflections along the inner edge of the dish are sometimes detected as faint colonies.
+- Colonies touching the inner wall of the dish are not counted (the band along the wall is
+  ignored, because reflections there look like colonies). Add them in the app if needed.
 - In very dense regions, touching colonies may get one circle, or a cluster may get one
   large circle.
 
