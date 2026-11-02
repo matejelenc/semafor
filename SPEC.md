@@ -1,6 +1,6 @@
 # semafor app: specification
 
-Status: agreed design, not implemented yet (2026-11-02). It replaces the earlier plan of a
+Status: agreed design, not implemented yet (updated 2026-11-02). It replaces the earlier plan of a
 fully automatic detector with an estimated accuracy.
 
 ## 1. Goal
@@ -14,6 +14,8 @@ Principles:
 - Nothing runs on a plate until the user asks for it.
 - Only **Save** changes an official annotation.
 - Every saved result records how it was made, so results can be compared and repeated.
+- The expert decides what counts as a colony, what is too faint to matter, and what is
+  ambiguous. Defaults are only a starting point, not a claim about the right answer.
 
 Not in scope for now:
 - batch processing;
@@ -88,7 +90,7 @@ too small to judge on them.
 │                                    │       added deleted          │
 │                                    │──────────────────────────────│
 │                                    │ DETECT                       │
-│                                    │ Method, 3 sliders            │
+│                                    │ Method, main sliders         │
 │                                    │ ▸ Advanced     [Detect]      │
 │                                    │──────────────────────────────│
 │                                    │ CLASSIFY                     │
@@ -111,7 +113,9 @@ too small to judge on them.
 - it replaces the circles the algorithm found earlier;
 - manually added or moved circles stay;
 - manually deleted circles stay deleted. A new detection is dropped if its centre lies within
-  `max(3 px, 0.5 · r)` of a deleted circle, where `r` is that circle's radius.
+  `max(3 px, 0.5 · r)` of a deleted circle, where `r` is that circle's radius;
+- `min_signal` hides faint circles immediately, without running Detect again. It never hides
+  manual circles.
 
 **Classify** gives each circle a colour:
 - it can run repeatedly, and colours set by hand stay;
@@ -200,6 +204,13 @@ on the image.
 Both methods work on the **detection image**: the pixel-wise maximum of both background-free
 channels. Circles centred outside the wall margin are dropped.
 
+| Parameter | Default | Range | Main | Meaning |
+|---|---|---|---|---|
+| `min_signal` | 0 (off) | 0-255 | yes | hides circles whose brighter channel, averaged inside the classification disc, is below this |
+
+`min_signal` has no general default because the brightness scale differs between plates. In
+the reference regions, a value of 80 improved `20260730_s4` and made `20251204_m3` worse.
+
 **Method** (main) is a choice between LoG, the default, and Foreground.
 
 **LoG: for most plates.** Existing `skimage.feature.blob_log`.
@@ -223,14 +234,14 @@ channels. Circles centred outside the wall margin are dropped.
 
 | Parameter | Default | Range | Main | Meaning |
 |---|---|---|---|---|
-| `min_brightness` | 8 | 1-50 | yes | how bright a pixel must be to count as colony |
+| `min_brightness` | 15 | 1-50 | yes | how bright a pixel must be to count as colony |
 | `local_contrast` | 0.65 | 0.3-0.95 | yes | higher separates touching colonies better but shrinks circles and loses faint neighbours |
-| `split` | 0.75 | 0-3 | yes | lower splits more readily |
+| `split` | 0.4 | 0-3 | yes | lower splits more readily |
 | `local_window` | 15 px | 5-51 | | area used for the local brightest pixel |
 | `min_area` | 12 px | 4-100 | | smaller regions are ignored |
 
-Known weakness: it can place false circles on bright agar. Its defaults are provisional until
-the reference regions are scored (section 9).
+Known weaknesses: it can place false circles on bright agar, and it still merges tightly
+touching colonies. Its defaults are rough; `split` was the lowest value tested.
 
 Typical time on the densest plate: LoG 0.8 s, Foreground 0.3 s.
 
@@ -291,9 +302,10 @@ than solved.
     "wall": [553.0, 560.0, 501.0],
     "background_size": 41,
     "plate_margin": 0.01,
+    "min_signal": 0,
     "method": "log",
     "log": {"threshold": 11, "min_radius": 2, "max_radius": 8, "overlap": 0.5, "num_sigma": 10},
-    "foreground": {"min_brightness": 8, "local_contrast": 0.65, "split": 0.75, "local_window": 15, "min_area": 12},
+    "foreground": {"min_brightness": 15, "local_contrast": 0.65, "split": 0.4, "local_window": 15, "min_area": 12},
     "t_green": -0.45,
     "t_red": 0.0,
     "disc_fraction": 0.7
@@ -336,9 +348,34 @@ Conclusions:
   radius 2-3 px.
 - Hough was not tested. It is unlikely to work at radius 2-8 px with soft edges.
 
-**Reference regions.** `scripts/annotate_regions.py` collects from-scratch annotations of four
-100 × 100 px regions in `data/reference_regions/`. They will be used to compare LoG and
-Foreground fairly and to set Foreground's defaults.
+**Reference regions.** Four 100 × 100 px regions in `data/reference_regions/` were annotated
+from scratch with `scripts/annotate_regions.py`, by a non-expert and quickly. Centres are
+approximate, many colours were uncertain, and no radii were recorded. They are a loose guide
+only. Dots were matched to circles within 5 px; 3 and 7 px gave similar conclusions.
+
+| Region | Dots | LoG default | Foreground, first default | Agreement, LoG / Foreground |
+|---|---|---|---|---|
+| `20251204_m3` | 90 | 47 circles | 41 circles | 0.67 / 0.61 |
+| `20260115_d3` | 33 | 26 circles | 17 circles | 0.78 / 0.52 |
+| `20260527_3_6` | 106 | 58 circles | 37 circles | 0.66 / 0.50 |
+| `20260730_s4` | 45 | 58 circles | 38 circles | 0.70 / 0.80 |
+
+Agreement is 2 × matched / (circles + dots). The first Foreground default used
+`min_brightness` 8 and `split` 0.75.
+
+- **Touching colonies are still undercounted.** On three regions LoG finds 52-79 % as many
+  circles as there are dots, often one circle over 2-4 dots. On the two densest of them, no
+  tested setting got past 59 of 106 and 53 of 90, so this stays a job for manual cleanup.
+- **Foreground stays the second method.** It lost on three of these dense regions. It was kept
+  for big colonies (`20260305_ms1`), which these regions do not cover.
+- **LoG defaults are unchanged.** `max_radius` 5 scored slightly higher here, but the regions
+  were chosen for density, and it scored much lower on the 17 annotated plates.
+- **Faint colonies are a matter of judgement.** On `20260730_s4` LoG circles many faint colonies
+  that were left unclicked. This led to `min_signal`.
+- **Colour looks promising, loosely.** Of 159 matched colonies, 141 got the same label, using
+  -0.45 and 0. Only 1 was called green by the annotator and red by the algorithm, and none the
+  other way round. The other 17 involve `ambiguous`; 12 of them were green dots that the
+  algorithm called ambiguous.
 
 ## 10. Build order
 
@@ -348,8 +385,7 @@ Foreground fairly and to set Foreground's defaults.
 3. Grid, folder selection and `counts.csv`.
 4. Try the app on Windows and Mac early, as neither has been tested. Fix any napari problems
    before polishing.
-5. Score the reference regions and update the defaults.
-6. Update `README.md` and `ALGORITHM.md`, and retire the old `detect` and `annotate` commands
+5. Update `README.md` and `ALGORITHM.md`, and retire the old `detect` and `annotate` commands
    and the `predictions` folder.
 
 Implementation notes from testing napari:
