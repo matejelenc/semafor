@@ -6,12 +6,12 @@ Each plate is imaged twice on the ChemiDoc:
 - **cy3** filter: red/orange-fluorescent colonies are bright.
 
 The two images are cropped by hand, so they are shifted by up to ~60 px relative to each
-other (there is no rotation or scaling). :func:`convert_folder` aligns every pair and saves
-it as a single RGB PNG with red = cy3 and green = cy2. All other code works on these PNGs.
+other (there is no rotation or scaling). Every pair is aligned and saved as a single RGB PNG
+with red = cy3 and green = cy2.
 
-Colonies are stored as CSV tables with one row per colony and the columns
-``x, y, radius`` (pixels, origin at the top-left corner) and ``label`` (``"green"`` or
-``"red"``).
+The scripts read colonies from CSV tables with one row per colony and the columns ``x, y,
+radius`` (pixels, origin at the top-left corner) and ``label``. The app has its own format;
+see :mod:`semafor.annotation`.
 """
 
 import re
@@ -41,15 +41,21 @@ class Plate:
     red: np.ndarray
 
 
+def _read_image(path: Path, flags: int) -> np.ndarray:
+    """Reads an image; unlike ``cv2.imread``, this also works for non-English paths on Windows."""
+    image = cv2.imdecode(np.fromfile(path, np.uint8), flags)
+    if image is None:
+        raise OSError(f"Could not read {path}")
+    return image
+
+
 def read_channel(path: Path) -> np.ndarray:
     """Reads one ChemiDoc TIFF as a float32 grayscale image.
 
     The ChemiDoc exports grayscale images as RGB(A) and paints saturated pixels pure red.
     Taking the maximum over the colour channels turns those marks back into saturated values.
     """
-    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    if image is None:
-        raise OSError(f"Could not read {path}")
+    image = _read_image(path, cv2.IMREAD_UNCHANGED)
     if image.ndim == 3:
         image = image[..., :3].max(axis=2)
     return image.astype(np.float32)
@@ -78,34 +84,34 @@ def align(green: np.ndarray, red: np.ndarray) -> tuple[np.ndarray, tuple[float, 
 
     window = cv2.createHanningWindow((size, size), cv2.CV_32F)
     (dx, dy), _ = cv2.phaseCorrelate(prepare(green), prepare(red), window)
-    shift = np.float32([[1, 0, -dx], [0, 1, -dy]])
-    height, width = green.shape
-    return cv2.warpAffine(red, shift, (width, height), flags=cv2.INTER_LINEAR), (dx, dy)
+    return shift_image(red, (dx, dy), green.shape), (dx, dy)
 
 
-def find_pairs(folder: Path) -> dict[str, tuple[Path, Path]]:
+def shift_image(image: np.ndarray, shift: tuple[float, float], shape: tuple[int, int]) -> np.ndarray:
+    """Moves an image by minus ``shift`` = (dx, dy) into a frame of the given (height, width)."""
+    matrix = np.float32([[1, 0, -shift[0]], [0, 1, -shift[1]]])
+    return cv2.warpAffine(image, matrix, (shape[1], shape[0]), flags=cv2.INTER_LINEAR)
+
+
+def find_pairs(folder: Path) -> tuple[dict[str, tuple[Path, Path]], list[str]]:
     """Finds all cy2/cy3 image pairs in ``folder`` and its sub-folders.
 
     Files must be named ``<prefix>cy2.tif`` and ``<prefix>cy3.tif`` (an underscore before
-    ``cy`` is optional). The plate name is ``<parent folder>_<prefix>``.
+    ``cy`` is optional, ``.tiff`` and upper case are fine). The plate name is
+    ``<parent folder>_<prefix>``.
 
     Returns:
-        Mapping from plate name to the (cy2 path, cy3 path) pair. Unpaired files are skipped
-        with a warning.
+        Mapping from plate name to the (cy2 path, cy3 path) pair, and the names of plates
+        that have only one of the two files.
     """
     found: dict[str, dict[str, Path]] = {}
-    for path in sorted(folder.rglob("*.tif*")):
+    for path in sorted(folder.rglob("*")):
         match = _PAIR_PATTERN.match(path.stem)
-        if match:
+        if match and path.suffix.lower() in (".tif", ".tiff"):
             name = f"{path.parent.name}_{match['prefix']}"
             found.setdefault(name, {})[match["channel"]] = path
-    pairs = {}
-    for name, channels in found.items():
-        if set(channels) == {"2", "3"}:
-            pairs[name] = (channels["2"], channels["3"])
-        else:
-            print(f"Warning: {name} has no matching cy2/cy3 partner, skipped.")
-    return pairs
+    pairs = {name: (files["2"], files["3"]) for name, files in found.items() if set(files) == {"2", "3"}}
+    return pairs, [name for name in found if name not in pairs]
 
 
 def save_plate(plate: Plate, folder: Path) -> Path:
@@ -113,31 +119,20 @@ def save_plate(plate: Plate, folder: Path) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{plate.name}.png"
     bgr = np.dstack([np.zeros_like(plate.green), plate.green, plate.red])
-    cv2.imwrite(str(path), np.clip(np.round(bgr), 0, 255).astype(np.uint8))
+    write_png(path, np.clip(np.round(bgr), 0, 255).astype(np.uint8))
     return path
+
+
+def write_png(path: Path, image: np.ndarray) -> None:
+    """Writes an image as PNG; unlike ``cv2.imwrite``, this works for non-English paths on Windows."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    cv2.imencode(".png", image)[1].tofile(path)
 
 
 def load_plate(path: Path) -> Plate:
     """Loads a plate saved by :func:`save_plate`."""
-    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise OSError(f"Could not read {path}")
-    bgr = bgr.astype(np.float32)
+    bgr = _read_image(path, cv2.IMREAD_COLOR).astype(np.float32)
     return Plate(name=Path(path).stem, green=bgr[..., 1], red=bgr[..., 2])
-
-
-def convert_folder(raw_dir: Path, plate_dir: Path) -> None:
-    """Aligns every new cy2/cy3 pair in ``raw_dir`` and saves it to ``plate_dir``.
-
-    Plates that already exist in ``plate_dir`` are skipped.
-    """
-    for name, (cy2, cy3) in find_pairs(raw_dir).items():
-        if (plate_dir / f"{name}.png").exists():
-            continue
-        green = read_channel(cy2)
-        red, (dx, dy) = align(green, read_channel(cy3))
-        save_plate(Plate(name, green, red), plate_dir)
-        print(f"{name}: cy3 shifted by ({dx:+.1f}, {dy:+.1f}) px")
 
 
 def read_colonies(path: Path) -> pd.DataFrame:

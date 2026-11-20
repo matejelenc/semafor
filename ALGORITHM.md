@@ -1,8 +1,12 @@
 # The algorithm
 
-This document explains how semafor finds and classifies colonies, why it is built this way,
-and how its accuracy is measured. For how to *use* it, see the [README](README.md). The
-code is in [`src/semafor/`](src/semafor/); every step below names the function that does it.
+This document explains how semafor finds and classifies colonies and why it is built this
+way. For how to *use* it, see the [README](README.md). The code is in
+[`src/semafor/`](src/semafor/); every step below names the function that does it.
+
+The app runs these steps one at a time, with parameters the user can change, so the values
+below are defaults and starting points. Sections 7 and 8 describe the accuracy estimate of the
+older one-step `detection.detect`, which the app does not use.
 
 Numbers quoted here come from the 86 plates (8 imaging sessions, ~90 000 detected colonies)
 in `data/raw/` as of 2026-10-30, see `results/image_statistics.csv` and `.png`.
@@ -15,7 +19,7 @@ cy2.tif ─┐                                   ┌─ top-hat(cy2) ─┐
 cy3.tif ─┘                                   └─ top-hat(cy3) ─┘                                      │
                                      mean brightness in 0.7·r disc, both channels ◄──────────────────┘
                                                           │
-                                  log10(cy3 / cy2) > red_threshold ?  →  red : green
+                     log10(cy3 / cy2) < t_green → green,  > t_red → red,  otherwise ambiguous
 ```
 
 The key design decision: **every colony is detected once, in both channels together, and
@@ -95,7 +99,7 @@ plates with weak, uneven glow; fitting one circle to the outline of the bright r
 onto the outer rim, and fitting one circle to the strongest peak per ray locks onto colonies
 along the wall on dense plates.
 
-## 5. Detection (`detection.detect`)
+## 5. Detection (`detection.find_log`, `detection.find_foreground`)
 
 Every colony is bright in at least one channel, so detection runs on the pixel-wise maximum
 of the two top-hat images. Using the maximum rather than the sum keeps the result
@@ -107,8 +111,8 @@ Colonies are found with the **Laplacian of Gaussian (LoG) blob detector**
 centre with a negative surround. For a disc of radius r it responds most strongly at
 σ = r/√2. Local maxima in (x, y, σ) above `threshold` are colonies, with radius r = √2·σ.
 If two detections overlap by more than `overlap` (50 %) of their area, the smaller is
-dropped. Unlike the Hough transform used by the MATLAB script, LoG uses all pixels of a
-colony, not only its edge, so it is robust to blurry colonies.
+dropped. LoG uses all pixels of a colony, so one setting behaves steadily across plates, but it
+tends to merge overlapping colonies into one blob.
 
 The searched radius range (`min_radius`–`max_radius`, default 2–8 px) is the most
 important trade-off. Colonies range from ~3 px (dense plates of the July 2026 sessions) to
@@ -120,7 +124,53 @@ small `max_radius`: 15 % of colonies now sit at the upper bound of 8 px, 4 % at 
 `threshold` is in grey levels of the top-hat image. The tuned value is 11: at 3–5, noise in
 the dim cy3 channel is detected as colonies; above ~15, faint real colonies are missed.
 
-## 6. Classification (`detection.detect`, `detection.mean_in_discs`)
+The second method, `find_foreground`, is for what LoG handles badly: big colonies, which get
+several circles, and chains, whose middles it misses. It needs no radius range:
+
+1. A pixel is foreground if it is above `min_brightness` and above `local_contrast` × the
+   brightest pixel within `local_window`, so that a faint colony next to a bright one can
+   still be separated from it.
+2. The distance transform of the foreground gives each pixel its distance to the background.
+   This is erosion at every size at once: a pixel's value is the number of erosions it would
+   survive. Unlike a single erosion, it cannot erase small colonies.
+3. Peaks standing at least `split` above their surroundings (`h_maxima`) seed a watershed, which
+   gives one region per colony. Regions below `min_area` are ignored. The circle has the
+   region's area.
+
+Tightly touching colonies with no neck and no dip remain one region in both methods; see
+SPEC.md section 9. Foreground can also place false circles on bright agar.
+
+The third method, `find_channel_peaks`, is for touching colonies. It only looks for centres, as
+only the count matters, so the radius is a fixed value used for drawing and measuring colour:
+
+1. Each channel is sharpened with a difference of Gaussians (σ = `colony_size` minus
+   σ = 2.5 × `colony_size`), which deepens the dips between touching colonies. Searching the
+   channels separately keeps a faint colony next to a bright one of the other colour, which has
+   no peak of its own in the maximum of both channels.
+2. A local maximum counts if it stands at least `separation` above the saddle to a higher
+   neighbour (`h_maxima`). This is measured on the log of the image, so the same relative dip
+   counts in faint and bright colonies. It must also reach `threshold`.
+3. A peak is dropped if its channel is below `bleed_through` × the other channel there, as it is
+   then only the other colour leaking through. The default of 0.35 corresponds to `t_green`.
+4. Of peaks closer than `min_distance`, only the strongest stays, so a colony that is bright in
+   both channels is counted once.
+
+Sharpening deepens a dip but cannot create one, and it also has a cost: at too small a
+`colony_size`, the flat top of a big colony turns into a ring with several peaks. `colony_size`
+must therefore suit the plate: 1 for small dense colonies, 2 for typical plates, 3-4 for big
+sparse colonies. SPEC.md section 9 has the evidence.
+
+Whichever method is used, `min_signal` then hides the algorithm's circles whose brighter
+channel is dimmer than this inside the measured disc. It takes effect immediately and does not
+affect manual circles. There is no general default, because the brightness scale differs
+between plates.
+
+A manually added circle can be snapped to its colony (`detection.snap_circle`): the brightest
+pixel near the click is taken as the colony, and rays in 16 directions run until the brightness
+falls below half of the peak. The median ray length is the radius, so a touching neighbour in
+some directions does not matter.
+
+## 6. Classification (`detection.measure`, `detection.label_from_ratio`)
 
 For each colony, the mean top-hat brightness inside a disc of 0.7 × its radius is measured
 in both channels: S₂ (cy2) and S₃ (cy3). The inner 70 % avoids the blurred edge and
@@ -128,7 +178,8 @@ neighbouring colonies. When discs overlap, the smaller colony keeps the shared p
 
 The colony's colour is
 
-    log_ratio = log10((S₃ + 1) / (S₂ + 1)),   label = red if log_ratio > red_threshold, else green.
+    log_ratio = log10((S₃ + 1) / (S₂ + 1))
+    label = green if log_ratio < t_green,  red if log_ratio > t_red,  otherwise ambiguous.
 
 The +1 (one grey level) avoids division by zero. A ratio cancels everything that scales
 both channels equally: colony size, overall brightness, and dimming by ink on the lid.
@@ -260,14 +311,33 @@ wrong colours) dropped from 20 to 12 per 100 colonies.
 
 ## Parameters
 
-All in `detection.Params`; pass different values as `detect(plate, Params(threshold=6))`.
+All in `detection.Settings`; the app shows them with sliders. SPEC.md section 6 gives their
+ranges. They are stored with every annotation.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `min_radius` | 2 px | smallest colony radius searched for (tuned) |
-| `max_radius` | 8 px | largest colony radius searched for (tuned) |
-| `threshold` | 11 | minimum LoG blob strength (≈ grey levels above background) (tuned) |
-| `red_threshold` | −0.15 | log10(cy3/cy2) above which a colony is red (density minimum, section 6) |
-| `overlap` | 0.5 | overlap fraction above which the smaller of two detections is dropped |
+| `shift` | found automatically | shift between cy2 and cy3 |
 | `background_size` | 41 px | disc diameter for the top-hat background removal |
-| `plate_margin` | 0.01 | ignored band along the inner wall, as fraction of the wall radius (tuned) |
+| `wall` | fitted | centre and radius of the dish wall |
+| `plate_margin` | 0.01 | ignored band along the wall, as a fraction of its radius |
+| `min_signal` | 0 (off) | hides the algorithm's circles dimmer than this |
+| `method` | `log` | `log`, `foreground` or `peaks` |
+| `log.threshold` | 11 | minimum LoG blob strength (≈ grey levels above background) |
+| `log.min_radius`, `log.max_radius` | 2 px, 8 px | colony radii searched for |
+| `log.overlap` | 0.5 | overlap fraction above which the smaller of two circles is dropped |
+| `log.num_sigma` | 10 | number of sizes tried |
+| `foreground.min_brightness` | 15 | how bright a pixel must be to count as colony |
+| `foreground.local_contrast` | 0.65 | fraction of the local brightest pixel a pixel must reach |
+| `foreground.split` | 0.4 | height of a distance-transform peak needed to seed a region |
+| `foreground.local_window` | 15 px | area for the local brightest pixel |
+| `foreground.min_area` | 12 px | smaller regions are ignored |
+| `peaks.colony_size` | 1 | smoothing scale (px); raise it if one colony gets several circles |
+| `peaks.separation` | 0.1 | relative dip needed between two colonies; lower splits more readily |
+| `peaks.threshold` | 11 | minimum strength of a peak in the sharpened image |
+| `peaks.min_distance` | 4 px | of closer peaks, only the strongest stays |
+| `peaks.bleed_through` | 0.35 | a peak below this fraction of the other channel is ignored |
+| `t_green`, `t_red` | −0.45, 0 | log-ratio below which a colony is green, above which it is red |
+| `disc_fraction` | 0.7 | part of the radius in which the colour is measured |
+
+The one-step `detection.detect` used by the scripts has its own `Params`, with one threshold
+`red_threshold` = −0.15.

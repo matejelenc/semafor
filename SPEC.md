@@ -1,6 +1,6 @@
 # semafor app: specification
 
-Status: agreed design, not implemented yet (updated 2026-11-02). It replaces the earlier plan of a
+Status: built (2026-11-02); not yet tried on Windows or Mac. It replaces the earlier plan of a
 fully automatic detector with an estimated accuracy.
 
 ## 1. Goal
@@ -102,6 +102,9 @@ too small to judge on them.
 ```
 
 - Every slider also has a number box.
+- A filter under View draws all circles, or only green, red, ambiguous or uncoloured ones. It
+  changes neither the counts nor what is saved. It stays when switching plates and is shown next
+  to the counts. Detect sets it back to all circles.
 - Each parameter has a one-line tooltip in plain language.
 - A new plate starts from the default settings. A **Use previous plate's settings** button
   copies them from the plate opened last.
@@ -113,7 +116,8 @@ too small to judge on them.
 - it replaces the circles the algorithm found earlier;
 - manually added or moved circles stay;
 - manually deleted circles stay deleted. A new detection is dropped if its centre lies within
-  `max(3 px, 0.5 · r)` of a deleted circle, where `r` is that circle's radius;
+  `max(3 px, 0.5 · r)` of a deleted circle, where `r` is that circle's radius. The same rule
+  stops a detection from landing on a manual circle;
 - `min_signal` hides faint circles immediately, without running Detect again. It never hides
   manual circles.
 
@@ -147,12 +151,12 @@ too small to judge on them.
 | Action | Input |
 |---|---|
 | Zoom | mouse wheel |
-| Pan | hold Space and drag |
-| Add circle | Add mode (P), click; the circle snaps to the nearest brightness peak |
+| Pan | drag; in Select mode, hold Space and drag |
+| Add circle | Add mode (P), click; the circle snaps to the nearest brightness peak (can be turned off) |
 | Select | Select mode (S), click or drag a box |
 | Move | Select mode, drag a circle |
-| Delete | D under the mouse, or Delete for the selection |
-| Set colour | G / R / A for selected circles and the next added ones |
+| Delete | right-click in Add mode, D under the mouse, or Delete for the selection |
+| Set colour | G / R / A for selected circles; with none selected, for the next added ones (press again for automatic) |
 | Resize | [ and ] |
 | Hide circles | V |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z (for this session, not stored in the cache) |
@@ -201,8 +205,9 @@ on the image.
 
 ### 6.4 Detection
 
-Both methods work on the **detection image**: the pixel-wise maximum of both background-free
-channels. Circles centred outside the wall margin are dropped.
+LoG and Foreground work on the **detection image**: the pixel-wise maximum of both
+background-free channels. Peaks works on each channel separately. Circles centred outside the
+wall margin are dropped.
 
 | Parameter | Default | Range | Main | Meaning |
 |---|---|---|---|---|
@@ -211,7 +216,7 @@ channels. Circles centred outside the wall margin are dropped.
 `min_signal` has no general default because the brightness scale differs between plates. In
 the reference regions, a value of 80 improved `20260730_s4` and made `20251204_m3` worse.
 
-**Method** (main) is a choice between LoG, the default, and Foreground.
+**Method** (main) is a choice between LoG, the default, Foreground and Peaks.
 
 **LoG: for most plates.** Existing `skimage.feature.blob_log`.
 
@@ -243,7 +248,22 @@ the reference regions, a value of 80 improved `20260730_s4` and made `20251204_m
 Known weaknesses: it can place false circles on bright agar, and it still merges tightly
 touching colonies. Its defaults are rough; `split` was the lowest value tested.
 
-Typical time on the densest plate: LoG 0.8 s, Foreground 0.3 s.
+**Peaks: for touching colonies.** Added 2026-11-02; see `detection.find_channel_peaks` and
+ALGORITHM.md section 5. It finds centres only, so its circles have a fixed size.
+
+| Parameter | Default | Range | Main | Meaning |
+|---|---|---|---|---|
+| `colony_size` | 1 | 1-6 | yes | smoothing scale; too low puts several circles on one colony, too high merges touching ones |
+| `separation` | 0.1 | 0.01-1 | yes | relative dip needed between two colonies; lower splits more readily |
+| `threshold` | 11 | 1-50 | yes | lower finds fainter colonies and more false ones |
+| `min_distance` | 4 px | 1-20 | | of closer peaks, only the strongest stays |
+| `bleed_through` | 0.35 | 0-1 | | a peak below this fraction of the other channel is ignored |
+
+The default suits the crowded plates the method is meant for, and it is too fine for big
+colonies, where `colony_size` must be raised. LoG stays the app's default until an expert has
+compared the methods on real plates.
+
+Typical time on the densest plate: LoG 0.8 s, Foreground 0.3 s, Peaks 0.9 s.
 
 ### 6.5 Classification
 
@@ -294,9 +314,11 @@ than solved.
 {
   "format": 1,
   "plate": "20251204_d2",
+  "session": "20251204",
   "saved_at": "2026-11-02T14:03:00",
   "flagged": false,
   "coverage": 0.32,
+  "classified": true,
   "settings": {
     "shift": [12.4, -3.1],
     "wall": [553.0, 560.0, 501.0],
@@ -311,14 +333,18 @@ than solved.
     "disc_fraction": 0.7
   },
   "circles": [
-    {"x": 120.4, "y": 88.1, "radius": 5.2, "label": "green", "log_ratio": -1.02,
+    {"x": 120.4, "y": 88.1, "radius": 5.2, "label": "green", "log_ratio": -1.02, "signal": 92.0,
      "source": "auto", "label_source": "auto"}
   ],
+  "hidden": [],
   "deleted": [{"x": 300.0, "y": 410.5, "radius": 7.1}],
   "counts": {"green": 390, "red": 88, "ambiguous": 31, "total": 509}
 }
 ```
 
+- `circles` are the circles that count. `hidden` have the same fields, and are the algorithm's
+  circles currently hidden by `min_signal`.
+- `signal` is the mean brightness of the brighter channel in the measured disc.
 - `source` is `auto` or `manual`; a moved or resized circle becomes `manual`.
 - `label_source` is `auto` or `manual`.
 - `label` is `null` until the circle is classified.
@@ -346,7 +372,6 @@ Conclusions:
 - No classical method here solves dense streaks.
 - Contrast steps do not create separation, and plain erosion would also remove colonies of
   radius 2-3 px.
-- Hough was not tested. It is unlikely to work at radius 2-8 px with soft edges.
 
 **Reference regions.** Four 100 × 100 px regions in `data/reference_regions/` were annotated
 from scratch with `scripts/annotate_regions.py`, by a non-expert and quickly. Centres are
@@ -377,22 +402,51 @@ Agreement is 2 × matched / (circles + dots). The first Foreground default used
   other way round. The other 17 involve `ambiguous`; 12 of them were green dots that the
   algorithm called ambiguous.
 
-## 10. Build order
+**Peaks and Hough (2026-11-02).** Prompted by the old MATLAB script, which has no step for
+overlap beyond `imfindcircles` itself. Agreement on the reference regions uses the same 5 px
+matching. The full-plate score is pooled over the 17 annotated plates, which were corrected from
+LoG output and so favour LoG.
 
-1. Separate detection from classification in `detection.py`, add the Foreground method, and
-   add JSON reading and writing, with tests.
-2. Plate view: image, sliders, Detect, Classify, edits, cache, Save and Reset.
-3. Grid, folder selection and `counts.csv`.
-4. Try the app on Windows and Mac early, as neither has been tested. Fix any napari problems
-   before polishing.
-5. Update `README.md` and `ALGORITHM.md`, and retire the old `detect` and `annotate` commands
-   and the `predictions` folder.
+| Method | Circles found in the four regions (90, 33, 106, 45 dots) | Agreement | Full-plate score |
+|---|---|---|---|
+| LoG, default | 47, 26, 58, 58 | 0.67, 0.78, 0.66, 0.70 | 0.94 |
+| Peaks, `colony_size` 1 (app default) | 60, 36, 96, 68 | 0.79, 0.81, 0.87, 0.73 | 0.75 |
+| Peaks, `colony_size` 2, `separation` 0.2 | 35, 20, 61, 52 | 0.54, 0.72, 0.69, 0.72 | 0.87 |
+| Hough, bright-only voting, radius 3-6, tuned on the regions | 59, 37, 73, 59 | 0.78, 0.89, 0.77, 0.75 | 0.77 |
+| Hough, bright-only voting, radius 3-8, tuned on full plates | not measured | not measured | 0.84 |
 
-Implementation notes from testing napari:
-- The Points layer's `A` shortcut (select all) overrides viewer shortcuts, so it must be
-  overridden on the layer.
-- Selecting a point changes the colour of the next added point, so the current colour must be
-  set again afterwards.
+- **No single setting does both.** Fine settings separate crowded colonies but over-split big
+  ones, for Peaks and Hough alike, which supports tuning per plate.
+- **Sparse plates.** With `colony_size` 2, Peaks scores 0.72 and 0.85 on the two 20260305 plates,
+  where LoG scores 0.57 and 0.73. With its best setting per plate, Peaks gets 0.85 and 0.87, which
+  is optimistic because that setting was chosen with the annotations. Hough scores at most 0.43
+  and 0.37 there: at low vote counts it fills the plate with false circles (297 where 36 are
+  annotated on `20260305_ms2`).
+- **Hough needs bright-only voting.** OpenCV's `HoughCircles` votes on both sides of an edge and
+  puts centres in dark gaps; it scored about 0.68 on the regions. Bright-only voting, like
+  `ObjectPolarity='Bright'`, was a small prototype, not `imfindcircles` itself. It was run on
+  the maximum of both channels only, and it was not added to the app.
+- **On two overlapping discs of known size**, Hough often finds both where LoG finds one. Hough
+  fails when the blur is about as wide as the radius, since the edges are then gone.
+
+## 10. State and next steps
+
+Built: all of the above, with tests in `tests/`. Next:
+
+1. Try the app on Windows and Mac, as neither has been tested, and fix any napari problems.
+2. Give it to an expert. They report what the issues are and from what brightness a circle is an
+   actual colony. Quality estimation is not planned until then.
+
+Implementation notes:
+- The napari canvas is embedded with `napari.qt.QtViewer` in our own window, so that napari's
+  layer lists and menus do not appear.
+- Keep one canvas for the app's lifetime. With several in one process, OpenGL intermittently
+  failed with `Index out of range` in `glGetActiveUniform`, which aborted the process. Adding
+  a canvas to an open window also makes Qt rebuild the window.
+- Shortcuts are `QShortcut`s on the plate view, which take priority over napari's own keys.
+- Selecting a point in napari changes that layer's defaults for new points, so the annotation,
+  not the layer, is the source of truth; the layer is redrawn from it after every change.
+- PyQt aborts on an unhandled error in the event loop, so `app.run` installs an error dialog.
 
 Possible later steps, if the chemists want them:
 - a trained model such as Cellpose or StarDist, using saved annotations as training data;

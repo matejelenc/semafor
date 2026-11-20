@@ -1,201 +1,196 @@
-"""Interactive app for checking and correcting colony annotations, built on napari.
+"""The semafor app: pick folders, choose a plate on the grid, work on it. See SPEC.md."""
 
-The app shows one plate at a time as a false-colour image (cy2 in green, cy3 in red) with
-a circle around every colony. It starts from the person's saved annotation if there is one,
-otherwise from the algorithm's prediction. Corrected colonies are saved as CSV files in
-``data/annotations/``; a plate counts as checked once its file exists there.
-"""
-
+import sys
+import traceback
 from pathlib import Path
 
-import napari
-import numpy as np
-import pandas as pd
-from napari.layers import Points
-from qtpy.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from napari.qt import get_qapp, get_stylesheet
+from qtpy.QtCore import QSettings, Qt, QTimer
+from qtpy.QtWidgets import (
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
-from semafor.detection import plate_mask
-from semafor.paths import ANNOTATION_DIR, PLATE_DIR, PREDICTION_DIR
-from semafor.plates import load_plate, read_colonies, write_colonies
+from semafor.grid_view import GridView
+from semafor.plate_view import PlateView
+from semafor.project import UNSAVED, Project
 
-COLORS = {"green": "lime", "red": "red"}
-HELP = """\
-<b>Keys</b> (the <i>colonies</i> layer must be selected):<br>
-<b>P</b> add mode: click to add a colony<br>
-<b>S</b> select mode: click or drag a colony to select and move it; drag on empty space to select several<br>
-<b>Z</b> pan/zoom mode (the mouse wheel zooms in every mode, hold <b>Space</b> to pan)<br>
-<b>Delete</b> remove selected colonies<br>
-<b>G</b> / <b>R</b> mark selected (and newly added) colonies green / red<br>
-<b>[</b> / <b>]</b> shrink / grow selected colonies (or use the <i>point size</i> slider)<br>
-<b>V</b> hide / show the circles<br>
-<b>N</b> / <b>B</b> next / previous plate<br>
-<b>Ctrl+S</b> save<br><br>
-The plate is saved (= marked as checked) when you press Save, go to another plate, or
-close the window after making changes. If an image looks too dark or bright, adjust the
-<i>contrast limits</i> of the cy2 / cy3 layer.
-"""
+ABOUT_FOLDERS = """<h2>semafor</h2>
+Counts green and red colonies on ChemiDoc plates.<br><br>
+<b>Images folder</b>: one sub-folder per imaging session, with a pair of files per plate:<br>
+&nbsp;&nbsp;<code>20251204/d1_cy2.tif</code> and <code>20251204/d1_cy3.tif</code><br>
+It is only read.<br><br>
+<b>Results folder</b>: annotations and counts are written here."""
 
 
-class AnnotationApp:
-    """napari viewer with a side panel for going through plates and saving annotations."""
+class StartPage(QWidget):
+    """The first screen: choosing the two folders."""
 
-    def __init__(self, start: str | None = None) -> None:
-        """Opens the app.
+    def __init__(self, on_open) -> None:
+        super().__init__()
+        self.on_open = on_open
+        settings = QSettings("semafor", "semafor")
+        self.images = QLineEdit(str(settings.value("images", "")))
+        self.results = QLineEdit(str(settings.value("results", "")))
+        self.problem = QLabel()
+        self.problem.setWordWrap(True)
+        self.problem.setStyleSheet("color: #eb6834;")
 
-        Args:
-            start: Name of the plate to show first. By default the first plate that has not
-                been checked yet.
-        """
-        self.names = sorted(p.stem for p in PLATE_DIR.glob("*.png"))
-        if not self.names:
-            raise FileNotFoundError(f"No plates in {PLATE_DIR}. Run 'semafor convert' first.")
-        if start is None:
-            start = next((n for n in self.names if not self._annotation_path(n).exists()), self.names[0])
-        self.viewer = napari.Viewer(title="semafor: colony annotation")
-        self.points: Points | None = None
-        self.index = -1
-        self.changed = False
-        self._build_panel()
-        self.viewer.bind_key("n", lambda _: self.go_to(self.index + 1), overwrite=True)
-        self.viewer.bind_key("b", lambda _: self.go_to(self.index - 1), overwrite=True)
-        self.viewer.bind_key("Control-s", lambda _: self.save(), overwrite=True)
-        QApplication.instance().aboutToQuit.connect(self._save_if_changed)
-        self.go_to(self.names.index(start))
+        form = QFormLayout()
+        form.addRow("Images folder", self._path_row(self.images))
+        form.addRow("Results folder", self._path_row(self.results))
+        open_button = QPushButton("Open")
+        open_button.clicked.connect(self.submit)
+        text = QLabel(ABOUT_FOLDERS)
+        text.setWordWrap(True)
 
-    @staticmethod
-    def _annotation_path(name: str) -> Path:
-        return ANNOTATION_DIR / f"{name}.csv"
+        column = QVBoxLayout()
+        column.addStretch()
+        column.addWidget(text)
+        column.addLayout(form)
+        column.addWidget(self.problem)
+        column.addWidget(open_button)
+        column.addStretch()
+        holder = QWidget()
+        holder.setLayout(column)
+        holder.setMaximumWidth(700)
+        layout = QHBoxLayout(self)
+        layout.addWidget(holder, alignment=Qt.AlignCenter)
 
-    def _build_panel(self) -> None:
-        self.plate_box = QComboBox()
-        self.plate_box.activated.connect(self.go_to)
-        previous, following, save = QPushButton("< Previous"), QPushButton("Next >"), QPushButton("Save")
-        previous.clicked.connect(lambda: self.go_to(self.index - 1))
-        following.clicked.connect(lambda: self.go_to(self.index + 1))
-        save.clicked.connect(self.save)
-        buttons = QHBoxLayout()
-        for button in (previous, save, following):
-            buttons.addWidget(button)
-        self.counts = QLabel()
-        help_text = QLabel(HELP)
-        help_text.setWordWrap(True)
-        layout = QVBoxLayout()
-        layout.addWidget(self.plate_box)
-        layout.addLayout(buttons)
-        layout.addWidget(self.counts)
-        layout.addWidget(help_text)
-        layout.addStretch()
-        panel = QWidget()
-        panel.setLayout(layout)
-        panel.setMaximumWidth(360)
-        self.viewer.window.add_dock_widget(panel, name="Plates", area="right")
+    def _path_row(self, line: QLineEdit) -> QWidget:
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(lambda: self._browse(line))
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(line, 1)
+        row.addWidget(browse)
+        holder = QWidget()
+        holder.setLayout(row)
+        return holder
 
-    def _refresh_panel(self) -> None:
-        self.plate_box.clear()
-        self.plate_box.addItems([("✓ " if self._annotation_path(n).exists() else "   ") + n for n in self.names])
-        self.plate_box.setCurrentIndex(self.index)
-        self.update_counts()
+    def _browse(self, line: QLineEdit) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder", line.text())
+        if folder:
+            line.setText(folder)
 
-    def update_counts(self) -> None:
-        """Shows the current number of green and red colonies in the side panel."""
-        labels = self.points.features["label"]
-        n_green, n_red = (labels == "green").sum(), (labels == "red").sum()
-        status = "checked" if self._annotation_path(self.names[self.index]).exists() else "not checked yet"
-        self.counts.setText(
-            f"<b>{self.names[self.index]}</b> ({status})<br>"
-            f"Green: {n_green} &nbsp; Red: {n_red} &nbsp; Total: {n_green + n_red}"
-        )
+    def submit(self) -> None:
+        """Checks the folders and opens them."""
+        images, results = self.images.text().strip(), self.results.text().strip()
+        if not images or not Path(images).is_dir():
+            self.problem.setText("Please choose an existing images folder.")
+        elif not results:
+            self.problem.setText("Please choose a results folder.")
+        elif not Project(Path(images), Path(results)).pairs:
+            self.problem.setText("No cy2/cy3 image pairs were found in the images folder.")
+        else:
+            settings = QSettings("semafor", "semafor")
+            settings.setValue("images", images)
+            settings.setValue("results", results)
+            self.on_open(Path(images), Path(results))
 
-    def go_to(self, index: int) -> None:
-        """Saves the current plate and shows the plate at position ``index``."""
-        if not 0 <= index < len(self.names) or index == self.index:
+
+class MainWindow(QMainWindow):
+    """One window with three screens: folders, grid and plate."""
+
+    def __init__(self, images: Path | None = None, results: Path | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle("semafor")
+        self.setStyleSheet(get_stylesheet("dark"))
+        self.resize(1500, 950)
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.start_page = StartPage(self.open_project)
+        self.stack.addWidget(self.start_page)
+        self.project: Project | None = None
+        self.grid: GridView | None = None
+        # One canvas for the app's whole lifetime: OpenGL can fail with several in a process, and
+        # adding one to an open window makes Qt rebuild the window.
+        self.plate = PlateView()
+        self.stack.addWidget(self.plate)
+        self.plate.back_to_grid.connect(self.show_grid)
+        self.stack.setCurrentWidget(self.start_page)
+        if images is not None and results is not None:
+            self.open_project(images, results)
+
+    def open_project(self, images: Path, results: Path) -> None:
+        """Shows the grid of the given folders."""
+        self._close_project()
+        self.project = Project(images, results)
+        self.plate.set_project(self.project)
+        self.grid = GridView(self.project)
+        self.stack.addWidget(self.grid)
+        self.grid.plate_chosen.connect(self.open_plate)
+        self.grid.change_folders.connect(self.change_folders)
+        self.plate.changed.connect(self.grid.refresh)
+        self.stack.setCurrentWidget(self.grid)
+
+    def open_plate(self, name: str) -> None:
+        """Shows one plate."""
+        try:
+            self.plate.open(name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "semafor", f"Could not open {name}:\n{error}")
             return
-        if self.points is not None:
-            self.save()
-        self.index = index
-        name = self.names[index]
-        plate = load_plate(PLATE_DIR / f"{name}.png")
-        inside = plate_mask(plate)
-        top = np.percentile(np.maximum(plate.green, plate.red)[inside], 99.9)
-        self.viewer.layers.clear()
-        for channel, label, colormap in ((plate.green, "cy2 (green)", "green"), (plate.red, "cy3 (red)", "red")):
-            # Both channels share the upper limit, so their brightness stays comparable.
-            limits = (float(np.median(channel[inside])), float(top))
-            self.viewer.add_image(channel, name=label, colormap=colormap, blending="additive", contrast_limits=limits)
-        path = self._annotation_path(name)
-        colonies = read_colonies(path if path.exists() else PREDICTION_DIR / f"{name}.csv")
-        self._add_points(colonies)
-        self.viewer.reset_view()
-        self.changed = False
-        self._refresh_panel()
+        self.stack.setCurrentWidget(self.plate)
+        self.plate.canvas.setFocus()
+        QTimer.singleShot(0, self.plate.viewer.reset_view)  # once the canvas has its final size
 
-    def _add_points(self, colonies: pd.DataFrame) -> None:
-        features = pd.DataFrame({"label": pd.Categorical(colonies["label"], categories=list(COLORS))})
-        self.points = self.viewer.add_points(
-            colonies[["y", "x"]].to_numpy(),
-            size=2 * colonies["radius"].to_numpy(),
-            features=features,
-            feature_defaults={"label": "green"},
-            border_color="label",
-            border_color_cycle=COLORS,
-            border_width=0.08,
-            face_color="transparent",
-            name="colonies",
-        )
-        self.points.current_size = float(np.median(self.points.size)) if len(colonies) else 12.0
-        self.points.mode = "select"
-        self.points.events.data.connect(self._on_edit)
-        self.points.events.size.connect(self._on_edit)
-        self.points.bind_key("g", lambda _: self.set_label("green"), overwrite=True)
-        self.points.bind_key("r", lambda _: self.set_label("red"), overwrite=True)
-        self.points.bind_key("[", lambda _: self.resize(1 / 1.15), overwrite=True)
-        self.points.bind_key("]", lambda _: self.resize(1.15), overwrite=True)
+    def show_grid(self) -> None:
+        """Returns to the grid."""
+        self.stack.setCurrentWidget(self.grid)
 
-    def _save_if_changed(self) -> None:
-        if self.changed:
-            self.save()
+    def change_folders(self) -> None:
+        """Returns to the first screen."""
+        self._close_project()
+        self.stack.setCurrentWidget(self.start_page)
 
-    def _on_edit(self, event=None) -> None:
-        self.changed = True
-        self.update_counts()
+    def _close_project(self) -> None:
+        if self.grid is not None:
+            self.plate.flush()
+            self.plate.changed.disconnect(self.grid.refresh)
+            self.stack.removeWidget(self.grid)
+            self.grid.deleteLater()
+            self.grid = None
 
-    def set_label(self, label: str) -> None:
-        """Gives the selected colonies (and colonies added from now on) the colour ``label``."""
-        selected = list(self.points.selected_data)
-        if selected:
-            self.points.features.loc[selected, "label"] = label
-            self.points.refresh_colors(update_color_mapping=False)
-            self._on_edit()
-        self.points.feature_defaults["label"] = label
+    def _remind_of_unsaved_work(self) -> None:
+        if self.grid is not None:
+            self.plate.flush()
+            unsaved = sum(self.project.status(name).state == UNSAVED for name in self.project.names)
+            if unsaved:
+                QMessageBox.information(self, "semafor", f"{unsaved} plate(s) have unsaved work. "
+                                                         "It is kept, and will be here next time.")
 
-    def resize(self, factor: float) -> None:
-        """Multiplies the radius of the selected colonies by ``factor``."""
-        selected = list(self.points.selected_data)
-        if selected:
-            sizes = self.points.size.copy()
-            sizes[selected] *= factor
-            self.points.size = sizes
-
-    def colonies(self) -> pd.DataFrame:
-        """Returns the colonies currently shown, as a colony table."""
-        return pd.DataFrame(
-            {
-                "x": self.points.data[:, 1],
-                "y": self.points.data[:, 0],
-                "radius": self.points.size / 2,
-                "label": self.points.features["label"].astype(str).to_numpy(),
-            }
-        )
-
-    def save(self) -> None:
-        """Saves the current plate's colonies to ``data/annotations/<plate>.csv``."""
-        write_colonies(self.colonies(), self._annotation_path(self.names[self.index]))
-        self.changed = False
-        self._refresh_panel()
-        self.viewer.status = f"Saved {self.names[self.index]}"
+    def closeEvent(self, event) -> None:
+        """Keeps all work in the cache, and reminds the user of what is not saved yet."""
+        self._remind_of_unsaved_work()
+        self.plate.canvas_widget.close()
+        super().closeEvent(event)
 
 
-def run(start: str | None = None) -> None:
-    """Opens the annotation app and blocks until it is closed."""
-    AnnotationApp(start)
-    napari.run()
+def _show_error(kind: type, error: BaseException, trace) -> None:
+    """Shows unexpected errors. Without this hook, PyQt closes the app, losing recent edits."""
+    traceback.print_exception(kind, error, trace)
+    QMessageBox.critical(None, "semafor", f"Something went wrong, but your saved work is safe.\n\n{kind.__name__}: {error}")
+
+
+def run(images: Path | None = None, results: Path | None = None) -> None:
+    """Opens the app and blocks until it is closed.
+
+    Args:
+        images: Images folder. By default it is asked for on the first screen.
+        results: Results folder. By default it is asked for on the first screen.
+    """
+    application = get_qapp()
+    sys.excepthook = _show_error
+    window = MainWindow(images, results)
+    window.show()
+    application.exec()

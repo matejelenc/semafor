@@ -3,8 +3,9 @@
 Counts green (cy2) and red/orange (cy3) fluorescent bacterial colonies on agar plates
 imaged with the ChemiDoc.
 
-An algorithm finds every colony and decides its colour. You check and correct the result
-in an app, and the program then counts the colonies.
+This is an app for semi-manual counting. You run the algorithm step by step on a plate, tune
+its parameters until the mistakes are few, fix the rest by hand, and save. The counts and the
+settings used are stored per plate.
 
 ## Open Problems
 1. **Merged colonies.** Overlapping colonies are detected as one circle.
@@ -22,148 +23,151 @@ in an app, and the program then counts the colonies.
    uv sync
    ```
 
-## Workflow
-
-All commands are run in a terminal inside this folder.
-
-**1. Add images.** Copy the ChemiDoc TIFFs of one imaging session into a new folder
-`data/raw/<date>/`, e.g. `data/raw/20261105/`. Every plate needs two files with the same
-name, ending in `cy2.tif` and `cy3.tif` (e.g. `d1_cy2.tif` and `d1_cy3.tif`). The plate
-is then called `<date>_<name>`, e.g. `20261105_d1`.
-
-**2. Align and detect.**
+## Starting the app
 
 ```
-uv run semafor convert
-uv run semafor detect
+uv run semafor
 ```
 
-`convert` aligns the cy2 and cy3 image of each new plate (they are cropped differently)
-and saves them as one image in `data/plates/`. `detect` finds the colonies on every new
-plate and saves them in `data/predictions/`. Both commands only process plates they have
-not processed before and take a few seconds per plate.
+On the first screen, choose two folders:
 
-**3. Check and correct.**
+- **Images folder**: one sub-folder per imaging session, with two files per plate that end in
+  `cy2.tif` and `cy3.tif`:
 
-```
-uv run semafor annotate
-```
+  ```
+  images/20251204/d1_cy2.tif
+  images/20251204/d1_cy3.tif
+  ```
 
-The app opens at the first plate you have not checked yet. Colonies the algorithm called
-green have a green circle, red ones a red circle. Fix what is wrong, then press **Next**.
-A quick look is usually enough: on typical plates about 1 in 10 colonies needs a
-correction (mostly faint specks, or two touching colonies with one circle). Look most
-carefully at sparse plates, at ink on the lid, and at colonies touching the dish wall,
-which are not counted.
+  This plate is called `20251204_d1`. The app only reads this folder.
+- **Results folder**: the app writes everything here. Annotations in this folder do not
+  depend on the images folder's location.
 
-| Key | Action |
+The app remembers both folders for the next time. You can also give them directly:
+`uv run semafor --images path/to/images --results path/to/results`.
+
+## Working on a plate
+
+The grid shows all plates by session, with their state and counts: **not started**,
+**unsaved** or **saved**. Click a plate to open it, in any order.
+
+**1. Detect.** Set the parameters and press **Detect**. Circles are white until they have a
+colour. Press Detect as often as you like. Circles you added or changed stay, and circles
+you deleted do not come back.
+
+**2. Fix the circles.** See the keys below. To see what the algorithm sees, choose *Detection
+image* under View. To hide faint circles immediately, use **Hide fainter than**.
+
+**3. Classify.** Press **Classify**. Each circle becomes green, red or ambiguous. After that,
+moving a threshold (or dragging its line on the histogram) changes the colours immediately.
+Colours you set by hand stay.
+
+**4. Save.** Press **Save** or Ctrl+S. Nothing else changes the official annotation. Everything
+in between is kept automatically as a working copy, so you can close the app or switch plates
+at any time without losing work. You can also re-open a saved plate and change it: the saved
+version stays as it is until you press Save again.
+
+| Input | Action |
 |---|---|
-| mouse wheel | zoom (hold **Space** and drag to move around) |
-| **P** | add mode: click to add a colony |
-| **S** | select mode: click or drag a colony to select and move it; drag on empty space to select several |
-| **Delete** | remove the selected colonies |
-| **G** / **R** | mark the selected colonies (and the ones you add next) green / red |
-| **[** / **]** | make the selected colonies smaller / larger (or use the *point size* slider) |
+| mouse wheel | zoom |
+| drag | move around (in Select mode, hold **Space**) |
+| **P** | Add mode: click to add a circle, right-click to delete one |
+| **S** | Select mode: click or drag a box to select, drag a selected circle to move it |
+| **D** | delete the circle under the mouse |
+| **Delete** | delete the selected circles |
+| **G** / **R** / **A** | make the selected circles green / red / ambiguous; with nothing selected, sets the colour of new circles (press again for automatic) |
+| **[** / **]** | make the selected circles smaller / larger |
 | **V** | hide / show the circles |
-| **N** / **B** | next / previous plate |
+| **Ctrl+Z** / **Ctrl+Shift+Z** | undo / redo |
 | **Ctrl+S** | save |
+| **B** / **N** | previous / next plate |
 
-The *colonies* layer must be selected in the layer list (bottom left) for these keys to
-work. A plate is saved, and from then on counts as checked (✓ in the plate list), when you
-press Save, go to another plate, or close the window after making changes. Corrections are
-saved in `data/annotations/`. If an image looks too dark, drag the *contrast limits*
-slider of the cy2 or cy3 layer.
+New circles snap to the nearest colony and take its size. Turn this off under Tools.
 
-**4. Count.**
+Other useful controls:
 
-```
-uv run semafor count
-```
+- Under **View**, the second list draws only green, only red, only ambiguous or only uncoloured
+  circles. It only changes what is drawn, not the counts or what is saved. Circles that are not
+  drawn cannot be edited. **cy2** and **cy3** switch the image channels instead.
+- **Flag** marks a plate as not reliably countable, for example because of smears. The app
+  suggests it when the coverage is high, but only you can set it.
+- **Reset** has *Revert to last saved* and *Start from scratch*. Both ask first. Neither changes
+  the saved annotation.
+- **Defaults** resets the parameters of a section. **Copy previous plate** takes the settings of
+  the plate you opened before. Every new plate starts from the defaults.
+- Every parameter explains itself when you hold the mouse over it. Rarely needed parameters
+  are under *Advanced* and *Image preparation*.
 
-This writes `results/counts.csv`, a table with the number of green, red and all colonies
-per plate, which opens in Excel. Plates you have not checked are counted from the
-algorithm's result and marked `checked = False`.
+## What to report back
 
-## Using it from Python
+The app is meant for finding out what experts need before anything is automated further.
+Useful things to note while using it:
 
-```python
-from semafor import load_plate, detect, Params
+- from what brightness a circle counts as a real colony (the value of **Hide fainter than**);
+- which colonies really are ambiguous, and whether the thresholds separate them well;
+- which settings work for which kinds of plates;
+- what is still slow or impossible to fix by hand.
 
-plate = load_plate("data/plates/20251204_d1.png")
-colonies = detect(plate)                      # table with x, y, radius, label, log_ratio
-colonies = detect(plate, Params(threshold=6)) # with different settings
-```
-
-## Analysis scripts
-
-**Image statistics.** After `convert` and `detect`, run:
-
-```
-uv run python scripts/image_statistics.py
-```
-
-It writes `results/image_statistics.csv`, with one row per plate: background brightness,
-saturated pixels, colony counts, median colony radius, and `ambiguous_pct`, the share of
-colonies whose colour is close to the green/red threshold (check these plates carefully).
-It also writes `results/image_statistics.png`, which shows the colour of every colony per
-session and the colony sizes.
-
-**Tuning and performance estimate.** The default settings are already tuned on 17 checked
-plates from all 8 sessions (see [ALGORITHM.md](ALGORITHM.md), section 8), so normally you
-never need to change them. Re-tune only if new kinds of plates look clearly worse. To do
-so, check a few plates per session in the app, then run:
-
-```
-uv run python scripts/gridsearch.py
-```
-
-It tries many detector settings on the checked plates, prints the best ones, and estimates
-how accurate the algorithm is on a new session. The results go to
-`results/performance.txt`, `performance.csv`, `performance.png` and `gridsearch.csv`. To
-use the new settings:
-1. Copy them into the defaults of `Params` in `src/semafor/detection.py`.
-2. Delete the `data/predictions/` folder.
-3. Run `uv run semafor detect` again.
-
-Your checked annotations are not touched.
+The settings used are saved with each plate, so these findings can be looked up later.
 
 ## Files
 
-| Folder | Contents |
+| In the results folder | Contents |
 |---|---|
-| `data/raw/` | original ChemiDoc TIFFs, one folder per imaging session |
-| `data/plates/` | aligned plates: PNG with cy3 in the red and cy2 in the green channel |
-| `data/predictions/` | colonies found by the algorithm (CSV) |
-| `data/annotations/` | colonies checked by a person (CSV); these are the ground truth |
-| `results/` | counts, statistics, algorithm performance |
-| `src/semafor/` | the code: `plates.py` (reading, aligning), `detection.py` (the algorithm), `app.py`, `evaluation.py`, `cli.py` |
-| `scripts/` | analyses: `image_statistics.py`, `gridsearch.py` (tuning and performance estimate) |
+| `annotations/<plate>.json` | official annotation, written only by Save |
+| `cache/<plate>.json` | working copy, updated automatically |
+| `counts.csv` | one row per saved plate: green, red, ambiguous, total, flag, number of manual changes; opens in Excel |
+| `plates/`, `thumbnails/` | aligned images and small images, made once per plate |
 
-Colony CSVs have one row per colony: `x`, `y` (pixel position of the centre, measured from
-the top-left corner), `radius` (pixels) and `label` (`green` or `red`).
+The JSON format is described in [SPEC.md](SPEC.md), section 8. It holds the circles that count
+(`circles`), those hidden as faint (`hidden`), those you deleted (`deleted`), the settings used
+and the counts.
+
+| In this repository | Contents |
+|---|---|
+| `src/semafor/` | `detection.py` (the algorithm), `annotation.py` (the rules for editing a plate), `project.py` (the two folders), `plate_view.py`, `grid_view.py`, `widgets.py`, `app.py` (the interface), `plates.py` (reading and aligning images), `evaluation.py` |
+| `tests/` | run with `uv run pytest` |
+| `scripts/` | older analyses, see below |
+| `data/raw/` | original ChemiDoc TIFFs, one folder per imaging session |
+| `data/plates/`, `data/predictions/`, `data/annotations/`, `results/` | data of the older analyses |
+| `data/reference_regions/` | four small regions annotated from scratch, a very loose guide |
+
+## Older analysis scripts
+
+These come from before the app and work on the files in `data/plates/`, `data/predictions/` and
+`data/annotations/`, not on the app's results folder. New plates are not added to these folders
+any more.
+
+- `uv run python scripts/image_statistics.py`: statistics per plate.
+- `uv run python scripts/gridsearch.py`: tunes the one-step `detect` function on `data/annotations/`.
+- `uv run python scripts/annotate_regions.py`: annotates `data/reference_regions/` from scratch.
 
 ## How the algorithm works
 
-[ALGORITHM.md](ALGORITHM.md) explains every step, the reasons behind it, and how accuracy
-is measured. In short:
+[ALGORITHM.md](ALGORITHM.md) explains every step and the reasons behind it. In short:
 1. The agar glow is subtracted from both images.
-2. Colonies are found as bright round spots in either image (Laplacian-of-Gaussian blob
-   detection).
-3. Each colony's brightness is measured in both images. If cy3 / cy2 is above a threshold,
-   the colony is red, otherwise green.
+2. Colonies are found as bright spots in either image, with one of three methods. *LoG* looks
+   for round bright blobs and suits most plates. *Foreground* splits bright areas by their shape
+   and suits big colonies and chains. *Peaks* sharpens each image and takes its brightest points,
+   and suits touching colonies. Its most important setting is *Colony size*: raise it if one
+   colony gets several circles.
+3. Each colony's brightness is measured in both images. Two thresholds on cy3 / cy2 make it
+   green, red or ambiguous.
 
 Every colony is found once, in both images together, so a colony can no longer be counted
 twice, once as green and once as red. That was the problem with the old MATLAB script.
 
 ## Known limitations
 
-- Handwriting on the lid can show up as red "colonies" in cy3. Delete them in the app.
-- Colonies touching the inner wall of the dish are not counted (the band along the wall is
-  ignored, because reflections there look like colonies). Add them in the app if needed.
-- In very dense regions, touching colonies may get one circle, or a cluster may get one
-  large circle.
+- Handwriting on the lid can show up as "colonies" in cy3. Delete them with a box in Select
+  mode.
+- Colonies touching the inner wall of the dish are ignored, because reflections there look like
+  colonies. Add them by hand, or lower the wall margin under *Image preparation*.
+- Tightly touching colonies often get one circle, in LoG and Foreground, and less often in Peaks. Plates with smears cannot be
+  counted colony by colony: flag them.
+- The app has only been tested on Linux so far, not yet on Windows or Mac.
 
 ## Troubleshooting
 
 If the app does not start and the error mentions `Attempt to retrieve context when no valid
-context`, start it with `PYOPENGL_PLATFORM=glx uv run semafor annotate`.
+context`, start it with `PYOPENGL_PLATFORM=glx uv run semafor`.
