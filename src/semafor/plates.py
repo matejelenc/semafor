@@ -11,7 +11,7 @@ with red = cy3 and green = cy2.
 
 The scripts read colonies from CSV tables with one row per colony and the columns ``x, y,
 radius`` (pixels, origin at the top-left corner) and ``label``. The app has its own format;
-see :mod:`semafor.annotation`.
+see ``results/colonies``.
 """
 
 import re
